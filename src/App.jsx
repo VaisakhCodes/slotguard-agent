@@ -151,7 +151,7 @@ function Header({ model, resetting, busy, onReset }) {
       <div className="top-inner wrap">
         <div className="wordmark">
           <span className="brand-mark"><Icon name="breaker" size={20} /></span>
-          <span>SLOTGUARD <span className="brand-detail"><b>//</b> RECEPTION AGENT</span></span>
+          <span>SLOTGUARD</span>
         </div>
         <div className="hard-limits mono" aria-label="Hard limits">
           <span>MAX <strong>8 STEPS</strong></span>
@@ -159,7 +159,6 @@ function Header({ model, resetting, busy, onReset }) {
           <span className="hard-email">EMAIL GATE<b aria-hidden="true">:</b> <strong>HUMAN CONFIRM</strong></span>
         </div>
         <div className="top-actions">
-          <span className="model-pill mono"><span aria-hidden="true" />{model}</span>
           <button type="button" className="button button-reset" onClick={onReset} disabled={busy}>
             {resetting ? <Spinner /> : <Icon name="reset" />}
             {resetting ? 'Resetting...' : 'Reset Demo'}
