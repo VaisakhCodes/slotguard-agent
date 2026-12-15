@@ -1,0 +1,36 @@
+:root {
+  --bg-canvas: #f3f4f1;
+  --bg-surface: #ffffff;
+  --bg-recessed: #e8eae5;
+  --bg-ink-bar: #18191b;
+  --border-hairline: #d1d5ce;
+  --border-strong: #18191b;
+  --text-primary: #18191b;
+  --text-secondary: #4b504c;
+  --text-tertiary: #737874;
+  --accent-vermilion: #d9381e;
+  --accent-vermilion-soft: #fbeae7;
+  --accent-ochre: #b45309;
+  --accent-ochre-soft: #fef3c7;
+  --accent-olive: #2e6f40;
+  --accent-olive-soft: #e7f3eb;
+
+  --font-display: "Space Grotesk", sans-serif;
+  --font-body: "Plus Jakarta Sans", sans-serif;
+  --font-mono: "JetBrains Mono", monospace;
+
+  font: 500 14px/1.5 var(--font-body);
+  color: var(--text-primary);
+  color-scheme: light;
+  background: var(--bg-canvas);
+  accent-color: var(--accent-olive);
+  -webkit-tap-highlight-color: transparent;
+}
+
+*, *::before, *::after { box-sizing: border-box; }
+body { margin: 0; min-width: 0; }
+button, textarea { font: inherit; color: inherit; }
+button { cursor: pointer; }
+button:disabled { cursor: default; }
+
+:where(h1, h2, h3, p, dl, dd, ol, pre) { margin: 0; }
