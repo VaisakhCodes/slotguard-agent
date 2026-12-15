@@ -274,3 +274,280 @@ class GeminiFunctionCall(BaseModel):
 class GeminiPart(BaseModel):
     model_config = ConfigDict(strict=True)
 
+    functionCall: GeminiFunctionCall | None = None
+    text: str = ""
+    thought: bool = False
+
+
+class GeminiCandidate(BaseModel):
+    model_config = ConfigDict(strict=True)
+
+    content: dict[str, Any] = Field(default_factory=dict)
+    finishReason: str | None = None
+
+
+def approval_signature(api_key: str, email: PendingEmail, receipt_id: str) -> str:
+    # Bind the draft to a server-issued receipt that survives a Vercel cold start.
+    payload = json.dumps(email.model_dump(mode="json"), sort_keys=True)
+    message = f"slotguard-email-v1:{receipt_id}:{payload}"
+    return hmac.digest(api_key.encode(), message.encode(), "sha256").hex()
+
+
+def issue_receipt(api_key: str, email: PendingEmail) -> str:
+    receipt_id = uuid4().hex
+    return f"{receipt_id}.{approval_signature(api_key, email, receipt_id)}"
+
+
+async def generate_content(
+    client: httpx.AsyncClient, model: str, payload: dict[str, Any]
+) -> httpx.Response:
+    return await client.post(f"{GEMINI_URL}/{model}:generateContent", json=payload)
+
+
+async def run_agent(state: AgentRequest) -> AgentResponse:
+    calendar = [slot.model_copy() for slot in state.calendar_state]
+    model = os.environ.get("GEMINI_MODEL", "").strip() or DEFAULT_MODEL
+    api_key = os.environ.get("GEMINI_API_KEY", "").strip()
+    trace: list[TraceStep] = []
+    total_tokens = 0
+    spend = 0
+
+    def finish(
+        status: Literal["DONE", "FAILED", "AWAITING_CONFIRMATION"],
+        reason: str,
+        summary: str,
+        pending_email: PendingEmail | None = None,
+    ) -> AgentResponse:
+        return AgentResponse(
+            final_report=FinalReport(status=status, reason=reason, summary=summary),
+            trace=trace,
+            total_steps=len(trace),
+            total_cost_usd=spend / MICRODOLLARS_PER_USD,
+            total_tokens=total_tokens,
+            pending_email=pending_email,
+            calendar_state=calendar,
+            outbox_state=state.outbox_state,
+            model_used=model,
+        )
+
+    if not api_key:
+        return finish("FAILED", "GEMINI_NOT_CONFIGURED", "The model API key is missing.")
+    if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._-]*", model):
+        return finish("FAILED", "GEMINI_NOT_CONFIGURED", "The model identifier is invalid.")
+
+    contents = [{"role": "user", "parts": [{"text": state.prompt}]}]
+    payload = {
+        "systemInstruction": {"parts": [{"text": SYSTEM_INSTRUCTION}]},
+        "tools": [{"functionDeclarations": FUNCTION_DECLARATIONS}],
+        "contents": contents,
+    }
+    try:
+        async with httpx.AsyncClient(headers={"x-goog-api-key": api_key}, timeout=20) as client:
+            while True:
+                started = perf_counter()
+                response = await generate_content(client, model, payload)
+                if response.status_code in (429, 503) and model != FALLBACK_MODEL:
+                    model = FALLBACK_MODEL
+                    response = await generate_content(client, model, payload)
+                response.raise_for_status()
+                data = response.json()
+                usage = GeminiUsage.model_validate(data.get("usageMetadata", {}))
+                turn_cost = (
+                    usage.promptTokenCount * PROMPT_TOKEN_COST
+                    + usage.candidatesTokenCount * CANDIDATE_TOKEN_COST
+                )
+                spend += turn_cost
+                total_tokens += usage.promptTokenCount + usage.candidatesTokenCount
+                if spend >= MAX_COST_USD * MICRODOLLARS_PER_USD:
+                    return finish("FAILED", COST_LIMIT_REASON, "No further tools ran after the spend cap.")
+
+                candidates = data.get("candidates")
+                if not candidates:
+                    return finish("FAILED", "GEMINI_NO_CANDIDATE", "Gemini returned no usable response.")
+                candidate = GeminiCandidate.model_validate(candidates[0])
+                if candidate.finishReason not in (None, "STOP"):
+                    return finish(
+                        "FAILED", "GEMINI_RESPONSE_STOPPED", "Gemini stopped before completing the request."
+                    )
+                parts = [GeminiPart.model_validate(part) for part in candidate.content.get("parts", [])]
+                calls = [part.functionCall for part in parts if part.functionCall is not None]
+                if not calls:
+                    summary = "\n".join(part.text for part in parts if not part.thought).strip()
+                    if not summary:
+                        return finish("FAILED", "GEMINI_EMPTY_RESPONSE", "Gemini produced no final summary.")
+                    return finish("DONE", "MODEL_FINISHED", summary)
+
+                model_latency = perf_counter() - started
+                results = []
+                for index, call in enumerate(calls):
+                    tool_started = perf_counter()
+                    result, pending = execute_tool(call.name, call.args, calendar)
+                    step = len(trace) + 1
+                    stop_reason = "TOOL_EXECUTED" if result["ok"] else "TOOL_ERROR"
+                    if step == MAX_STEPS:
+                        stop_reason = STEP_LIMIT_REASON
+                        if pending is not None:
+                            result = tool_error("CIRCUIT_BREAKER_MAX_STEPS", STEP_LIMIT_REASON)
+                    elif pending is not None:
+                        stop_reason = APPROVAL_GATE
+                        result["approval_receipt"] = issue_receipt(api_key, pending)
+
+                    # A batch shares one Gemini bill. Attribute it to the first tool only.
+                    latency = perf_counter() - tool_started + (model_latency if index == 0 else 0)
+                    trace.append(TraceStep(
+                        step=step,
+                        tool_name=call.name,
+                        stop_reason=stop_reason,
+                        input_args=call.args,
+                        output_result=result,
+                        latency_ms=round(latency * 1_000, 2),
+                        prompt_tokens=usage.promptTokenCount if index == 0 else 0,
+                        candidates_tokens=usage.candidatesTokenCount if index == 0 else 0,
+                        step_cost_usd=turn_cost / MICRODOLLARS_PER_USD if index == 0 else 0,
+                        cumulative_cost_usd=spend / MICRODOLLARS_PER_USD,
+                    ))
+                    if step == MAX_STEPS:
+                        return finish("FAILED", STEP_LIMIT_REASON, "The tool step budget is exhausted.")
+                    if pending is not None:
+                        return finish(
+                            "AWAITING_CONFIRMATION", APPROVAL_GATE, "An email draft is ready for review.", pending
+                        )
+
+                    function_response = {"name": call.name, "response": result}
+                    if call.id is not None:
+                        function_response["id"] = call.id
+                    results.append({"functionResponse": function_response})
+
+                # Preserve the original parts, including any Gemini thought signatures.
+                contents.append({**candidate.content, "role": "model"})
+                contents.append({"role": "user", "parts": results})
+    except httpx.HTTPError:
+        return finish("FAILED", "GEMINI_REQUEST_FAILED", "The model service could not complete the request.")
+    except (ValueError, KeyError, TypeError, AttributeError):
+        return finish("FAILED", "GEMINI_INVALID_RESPONSE", "The model service returned an invalid response.")
+
+
+app = FastAPI()
+ip_requests: OrderedDict[str, deque[float]] = OrderedDict()
+rate_lock = Lock()
+
+
+def error_response(status_code: int, reason: str, summary: str, **kwargs: Any) -> JSONResponse:
+    report = FinalReport(status="FAILED", reason=reason, summary=summary)
+    return JSONResponse(status_code=status_code, content={"final_report": report.model_dump()}, **kwargs)
+
+
+def client_ip(request: Request) -> str:
+    host = request.client.host if request.client else "unknown"
+    forwarded = request.headers.get("x-vercel-forwarded-for") if ON_VERCEL else None
+    if forwarded:
+        try:
+            return str(ip_address(forwarded.strip()))
+        except ValueError:
+            pass
+    return host
+
+
+def retry_after(ip: str) -> int | None:
+    with rate_lock:
+        now = monotonic()
+        cutoff = now - RATE_WINDOW
+        while ip_requests and next(iter(ip_requests.values()))[-1] <= cutoff:
+            ip_requests.popitem(last=False)
+        timestamps = ip_requests.setdefault(ip, deque())
+        while timestamps and timestamps[0] <= cutoff:
+            timestamps.popleft()
+        if len(timestamps) >= RATE_LIMIT:
+            return ceil(timestamps[0] + RATE_WINDOW - now)
+        timestamps.append(now)
+        ip_requests.move_to_end(ip)
+        return None
+
+
+@app.middleware("http")
+async def guard_api(request: Request, call_next):
+    if request.url.path.startswith("/api/") and request.method != "OPTIONS":
+        wait = retry_after(client_ip(request))
+        if wait is not None:
+            return error_response(
+                429, "RATE_LIMITED", "Too many requests. Try again after the rate window resets.",
+                headers={"Retry-After": str(wait)},
+            )
+    try:
+        return await call_next(request)
+    except Exception:
+        return error_response(500, "INTERNAL_ERROR", "The API could not complete the request.")
+
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origin_regex=r"http://(?:localhost|127\.0\.0\.1)(?::[0-9]+)?",
+    allow_methods=["GET", "POST"],
+    allow_headers=["Content-Type"],
+)
+
+
+@app.exception_handler(RequestValidationError)
+async def invalid_request(_request: Request, _error: RequestValidationError) -> JSONResponse:
+    return error_response(422, "INVALID_REQUEST", "The request body did not match the expected schema.")
+
+
+@app.get("/api/health")
+async def health() -> dict[str, str]:
+    return {"status": "ok"}
+
+
+@app.get("/api/seed")
+async def seed() -> ReceptionState:
+    return ReceptionState(calendar_state=seed_calendar(), outbox_state=[])
+
+
+@app.post("/api/agent")
+async def agent(request: AgentRequest) -> AgentResponse:
+    return await run_agent(request)
+
+
+@app.post("/api/confirm-email")
+async def confirm_email(request: ConfirmEmailRequest) -> AgentResponse:
+    last_step = request.trace[-1] if request.trace else None
+    receipt = last_step.output_result.get("approval_receipt") if last_step else None
+    api_key = os.environ.get("GEMINI_API_KEY", "").strip()
+    outbox = request.outbox_state.copy()
+    if (
+        not api_key
+        or last_step is None
+        or last_step.tool_name != "send_email"
+        or last_step.stop_reason != APPROVAL_GATE
+        or not isinstance(receipt, str)
+        or not re.fullmatch(r"[0-9a-f]{32}\.[0-9a-f]{64}", receipt)
+    ):
+        report = FinalReport(
+            status="FAILED", reason="INVALID_APPROVAL", summary="No valid pending email receipt was supplied."
+        )
+    else:
+        receipt_id, signature = receipt.split(".")
+        if not hmac.compare_digest(signature, approval_signature(api_key, request.pending_email, receipt_id)):
+            report = FinalReport(
+                status="FAILED", reason="INVALID_APPROVAL", summary="The email draft failed receipt verification."
+            )
+        elif request.approve:
+            if not any(item.id == receipt_id for item in outbox):
+                outbox.append(OutboxItem(
+                    **request.pending_email.model_dump(),
+                    id=receipt_id,
+                    sent_at=datetime.now(UTC).isoformat(),
+                    approved_by_human=True,
+                ))
+            report = FinalReport(
+                status="DONE", reason="EMAIL_APPROVED", summary="The approved email is recorded in the demo outbox."
+            )
+        else:
+            report = FinalReport(
+                status="FAILED", reason="EMAIL_REJECTED", summary="The user rejected the email draft."
+            )
+    return AgentResponse(
+        **request.model_dump(exclude={"approve", "pending_email", "outbox_state"}),
+        final_report=report,
+        pending_email=None,
+        outbox_state=outbox,
+    )
