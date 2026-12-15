@@ -4,6 +4,7 @@ import './App.css'
 const MAX_STEPS = 8
 const MAX_COST = 0.05
 const MAX_PROMPT = 500
+const DEFAULT_MODEL = 'gemini-3.5-flash-lite'
 const STORAGE_KEY = 'slotguard.reception.v1'
 const DAYS = ['Monday', 'Tuesday', 'Wednesday']
 const TIMES = ['09:00', '10:00', '11:00', '13:00', '14:00', '15:00', '16:00']
@@ -150,6 +151,7 @@ function Header({ model, resetting, busy, onReset }) {
       <div className="top-inner wrap">
         <div className="wordmark">
           <span className="brand-mark"><Icon name="breaker" size={20} /></span>
+          <span>SLOTGUARD <span className="brand-detail"><b>//</b> RECEPTION AGENT</span></span>
         </div>
         <div className="hard-limits mono" aria-label="Hard limits">
           <span>MAX <strong>8 STEPS</strong></span>
@@ -543,8 +545,10 @@ export default function App() {
     if (!pending) return
     return operate(approve ? 'approve' : 'reject', async () => {
       // Preserve the signed approval receipt nested in the final trace output.
+      const { trace, total_steps, total_cost_usd, total_tokens, model_used } = run
       const response = await requestApi('confirm-email', {
         ...reception, approve, pending_email: pending,
+        trace, total_steps, total_cost_usd, total_tokens, model_used,
       })
       acceptRun(response)
       if (response.final_report.reason === 'EMAIL_APPROVED') setActiveTab('outbox')
@@ -564,6 +568,7 @@ export default function App() {
   return (
     <>
       <a className="skip-link" href="#workspace">Skip to workspace</a>
+      <Header model={run?.model_used ?? DEFAULT_MODEL} resetting={operation === 'reset'} busy={Boolean(operation)} onReset={resetDemo} />
       <main id="workspace" className="wrap" tabIndex={-1}>
         <section className="app-frame" aria-labelledby="console-title" data-enter>
           <div className="workspace-intro">
